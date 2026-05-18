@@ -1,0 +1,7 @@
+{
+  "voice": "M1",
+  "speed": 1.05,
+  "lang": "auto",
+  "total_steps": 6,
+  "gpu": true
+}

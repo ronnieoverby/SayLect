@@ -1,0 +1,9 @@
+# Python virtual environment (large, regenerable, machine-specific)
+.venv/
+__pycache__/
+
+# Runtime log
+*.log
+
+# Audio test artifacts
+*.wav
