@@ -1,7 +1,7 @@
-"""Supertonic TTS tray app.
+"""SayLect - select text anywhere, press a hotkey, hear it spoken.
 
-Select text in any application, press Ctrl+Shift+Space, and hear it spoken.
-Press the hotkey again while it is talking to stop. Runs from the system tray.
+Select text in any application, press Ctrl+Shift+Space and SayLect reads it
+aloud. Press the hotkey again while it is talking to stop. Runs from the tray.
 """
 import ctypes
 import json
@@ -34,11 +34,11 @@ from langdetect import DetectorFactory, detect_langs
 
 DetectorFactory.seed = 0  # make langdetect deterministic
 
-APP_NAME = "Supertonic TTS"
+APP_NAME = "SayLect"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-LOG_PATH = APP_DIR / "supertonic_tts.log"
-MAIN_SCRIPT = APP_DIR / "supertonic_tts.py"
+LOG_PATH = APP_DIR / "saylect.log"
+MAIN_SCRIPT = APP_DIR / "saylect.py"
 
 HOTKEY = "ctrl+shift+space"
 HOTKEY_LABEL = "Ctrl+Shift+Space"
@@ -256,7 +256,7 @@ def grab_selection():
         pass
     # A null-free random marker: the clipboard round-trip preserves it exactly,
     # so we can poll until the focused app replaces it with the copied text.
-    marker = "supertonic-no-selection-" + uuid.uuid4().hex
+    marker = "saylect-no-selection-" + uuid.uuid4().hex
     marker_set = True
     try:
         pyperclip.copy(marker)
