@@ -123,8 +123,8 @@ Requirements:
 - A few hundred MB of disk for the Supertonic model
 
 ```bat
-git clone https://github.com/HPMED/saylect.git
-cd saylect
+git clone https://github.com/HPMED1/SayLect.git
+cd SayLect
 setup.bat
 ```
 
