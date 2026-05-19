@@ -7,3 +7,6 @@ __pycache__/
 
 # Audio test artifacts
 *.wav
+
+# User settings (generated automatically on first run)
+config.json

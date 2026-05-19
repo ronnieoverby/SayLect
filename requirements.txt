@@ -1,0 +1,7 @@
+supertonic
+keyboard
+pyperclip
+pystray
+Pillow
+sounddevice
+langdetect
