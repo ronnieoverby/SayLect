@@ -3,18 +3,24 @@
 Select text in any application, press Ctrl+Shift+Space and SayLect reads it
 aloud. Press the hotkey again while it is talking to stop. Runs from the tray.
 """
+import asyncio
 import ctypes
 import json
 import logging
 import os
-import socket
+import re
+import secrets
 import sys
 import threading
 import time
 import uuid
+from collections import deque
+from ctypes import wintypes
 from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import count
 from pathlib import Path
+from queue import Empty, Full, Queue
 
 # Under pythonw.exe there is no console; give libraries a sink so prints/tqdm
 # never raise on a None stream.
@@ -24,13 +30,13 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")
 
 import numpy as np
-import keyboard
 import pyperclip
 import sounddevice as sd
 import pystray
 from PIL import Image, ImageDraw
 from supertonic import TTS
 from langdetect import DetectorFactory, detect_langs
+from windows_hotkey import Hotkey, copy_keys_released, send_copy, user32, wait_for_copy_keys
 
 DetectorFactory.seed = 0  # make langdetect deterministic
 
@@ -43,9 +49,34 @@ MAIN_SCRIPT = APP_DIR / "saylect.py"
 HOTKEY = "ctrl+shift+space"
 HOTKEY_LABEL = "Ctrl+Shift+Space"
 SAMPLE_RATE = 44100
-MAX_CHARS = 5000
+MAX_CHARS = 32000
+SPEECH_CHUNK_CHARS = 700
+MULTILINGUAL_CHUNK_CHARS = 140
+JENNY_CHUNK_CHARS = 1400
+JENNY_VOICE = "en-US-JennyNeural"
+KOKORO_CHUNK_CHARS = 300
+KOKORO_SAMPLE_RATE = 24000
+PLAYBACK_PREFILL_WAIT = 0.25
+OFFLINE_SYNTHESIS_HEADROOM = 2.5
+EDGE_SAMPLE_RATE = 24000
+EDGE_TIMEOUT = 18
+EDGE_RETRY_DELAY = 60
 
 VOICES = ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"]
+EDGE_VOICES = [
+    ("Ava", "en-US-AvaMultilingualNeural"),
+    ("Andrew", "en-US-AndrewMultilingualNeural"),
+    ("Emma", "en-US-EmmaMultilingualNeural"),
+    ("Brian", "en-US-BrianMultilingualNeural"),
+    ("Jenny (English)", JENNY_VOICE),
+]
+KOKORO_VOICES = [
+    ("Heart (American)", 3),
+    ("Bella (American)", 2),
+    ("Michael (American)", 16),
+    ("Emma (British)", 21),
+    ("George (British)", 26),
+]
 SPEED_OPTIONS = [("Slower", 0.85), ("Normal", 1.05), ("Faster", 1.3), ("Fastest", 1.6)]
 QUALITY_OPTIONS = [("Fast", 4), ("Balanced", 6), ("Best", 8)]  # label -> synth steps
 
@@ -66,7 +97,9 @@ MIN_DETECT_CHARS = 12        # shorter text is too ambiguous to detect reliably
 MIN_DETECT_CONFIDENCE = 0.90  # below this, fall back to the generic "na" mode
 
 DEFAULT_CONFIG = {"voice": "F1", "speed": 1.05, "lang": "auto",
-                  "total_steps": 6, "gpu": True}
+                  "total_steps": 6, "gpu": True, "speech_mode": "edge",
+                  "edge_voice": EDGE_VOICES[0][1], "read_opencode": False,
+                  "kokoro_voice": KOKORO_VOICES[0][1]}
 
 logging.basicConfig(
     filename=str(LOG_PATH), filemode="a", level=logging.INFO,
@@ -93,6 +126,13 @@ def load_config():
             log.exception("could not read config; using defaults")
     if cfg.get("voice") not in VOICES:
         cfg["voice"] = DEFAULT_CONFIG["voice"]
+    if cfg.get("speech_mode") not in ("edge", "offline", "kokoro"):
+        cfg["speech_mode"] = DEFAULT_CONFIG["speech_mode"]
+    if not any(cfg.get("edge_voice") == voice for _, voice in EDGE_VOICES):
+        cfg["edge_voice"] = DEFAULT_CONFIG["edge_voice"]
+    if type(cfg["kokoro_voice"]) is not int or not any(
+            cfg["kokoro_voice"] == voice for _, voice in KOKORO_VOICES):
+        cfg["kokoro_voice"] = DEFAULT_CONFIG["kokoro_voice"]
     if cfg.get("lang") not in LANG_SETTINGS:
         cfg["lang"] = "auto"
     try:
@@ -100,6 +140,7 @@ def load_config():
     except (TypeError, ValueError):
         cfg["total_steps"] = 6
     cfg["gpu"] = bool(cfg.get("gpu", True))
+    cfg["read_opencode"] = cfg.get("read_opencode") is True
     if not existed:
         _write_config(cfg)
     return cfg
@@ -122,6 +163,10 @@ config = load_config()
 # --- shared state ----------------------------------------------------------
 engine = None
 engine_ready = threading.Event()
+offline_ready = False
+_kokoro = {}
+_kokoro_lock = threading.Lock()
+_edge_retry_after = 0.0
 voice_styles = {}
 icon = None
 
@@ -129,6 +174,7 @@ _job_seq = count(1)
 _state_lock = threading.Lock()
 _active_job = 0
 _last_trigger = 0.0
+_opencode_queue = deque(maxlen=5)
 
 
 # --- tray icon -------------------------------------------------------------
@@ -214,20 +260,18 @@ def warmup():
 
 
 def load_engine():
-    global engine
+    global engine, offline_ready
     try:
         apply_provider_preference()
         log.info("loading Supertonic engine...")
         engine = TTS(auto_download=True)
         get_style(config["voice"])
         warmup()
-        engine_ready.set()
-        log.info("engine ready")
-        set_state("idle")
-        notify(f"Ready. Select text anywhere and press {HOTKEY_LABEL}.")
-    except Exception as exc:
+        offline_ready = True
+        log.info("offline engine ready")
+    except Exception:
         log.exception("engine failed to load")
-        notify(f"Could not load the speech engine: {exc}")
+        notify("Could not load Supertonic. Offline speech is unavailable; see saylect.log.")
 
 
 def get_style(voice):
@@ -247,8 +291,11 @@ def read_clipboard():
         return ""
 
 
-def grab_selection():
+def grab_selection(job):
     """Copy the active selection out of the focused app with Ctrl+C."""
+    foreground = user32.GetForegroundWindow()
+    if not foreground or not wait_for_copy_keys(foreground, lambda: _active_job != job):
+        return ""
     saved = None
     try:
         saved = pyperclip.paste()
@@ -263,35 +310,31 @@ def grab_selection():
     except Exception:
         marker_set = False
         log.exception("clipboard write failed")
-    # The hotkey keys are still physically held -- drop Shift/Space so the
-    # synthetic Ctrl+C is not interpreted as Ctrl+Shift+C.
-    for key in ("shift", "space"):
-        try:
-            keyboard.release(key)
-        except Exception:
-            pass
-    time.sleep(0.04)
     try:
-        keyboard.send("ctrl+c")
-    except Exception:
-        log.exception("failed to send Ctrl+C")
-    text = ""
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline:
-        time.sleep(0.04)
+        if (_active_job != job or user32.GetForegroundWindow() != foreground
+                or not copy_keys_released()):
+            return ""
         try:
-            current = pyperclip.paste()
-        except Exception:
-            continue
-        if current and (not marker_set or current != marker):
-            text = current
-            break
-    if saved is not None and saved != marker:
-        try:
-            pyperclip.copy(saved)
-        except Exception:
-            pass
-    return text.strip()
+            send_copy()
+        except OSError:
+            log.exception("failed to send Ctrl+C")
+            return ""
+        deadline = time.monotonic() + 1.5
+        while _active_job == job and time.monotonic() < deadline:
+            time.sleep(0.04)
+            try:
+                current = pyperclip.paste()
+            except Exception:
+                continue
+            if current and (not marker_set or current != marker):
+                return current.strip()
+        return ""
+    finally:
+        if saved is not None and saved != marker:
+            try:
+                pyperclip.copy(saved)
+            except Exception:
+                pass
 
 
 # --- speech ----------------------------------------------------------------
@@ -322,7 +365,9 @@ def resolve_language(text):
     return "na"
 
 
-def synthesize(text):
+def synthesize_offline(text):
+    if not offline_ready:
+        raise RuntimeError("The Supertonic offline engine is unavailable. See saylect.log.")
     lang = resolve_language(text)
     steps = int(config.get("total_steps", 6))
     log.info("language: %s (setting=%s) steps=%d", lang, config.get("lang"), steps)
@@ -336,6 +381,270 @@ def synthesize(text):
     return np.ascontiguousarray(np.squeeze(np.asarray(wav)).astype(np.float32))
 
 
+def synthesize_kokoro(text, voice, speed):
+    language = "en" if voice in (21, 26) else "en-us"
+    # Selections and forced chunk breaks don't always end with punctuation.
+    # Give Kokoro a sentence ending so it can finish the last word naturally.
+    text = text.rstrip()
+    if not re.search(r"""[.!?…]["'”’)\]]*$""", text):
+        text += "."
+    with _kokoro_lock:
+        if language not in _kokoro:
+            from kokoro_engine import load_model
+
+            notify("Loading Kokoro. First use may download the voice model.")
+            _kokoro[language] = load_model(language)
+        audio = _kokoro[language].generate(text, sid=voice, speed=speed)
+    samples = np.asarray(audio.samples, dtype=np.float32)
+    if not samples.size:
+        raise RuntimeError("Kokoro returned no audio.")
+    log.info("Kokoro speech synthesized with speaker %d", voice)
+    return samples, audio.sample_rate
+
+
+async def fetch_edge_audio(text, voice, rate, timeout=EDGE_TIMEOUT):
+    import edge_tts
+
+    audio = bytearray()
+    async with asyncio.timeout(timeout):
+        request = edge_tts.Communicate(
+            text, voice, rate=rate, connect_timeout=5, receive_timeout=12)
+        async for chunk in request.stream():
+            if chunk["type"] == "audio":
+                audio.extend(chunk["data"])
+    if not audio:
+        raise RuntimeError("Edge returned no audio")
+    return bytes(audio)
+
+
+def synthesize_edge(text, timeout=EDGE_TIMEOUT):
+    import miniaudio
+
+    rate = round((float(config["speed"]) - 1) * 100)
+    mp3 = asyncio.run(fetch_edge_audio(text, config["edge_voice"], f"{rate:+d}%", timeout))
+    decoded = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.FLOAT32,
+                               nchannels=1, sample_rate=EDGE_SAMPLE_RATE)
+    if not decoded.num_frames:
+        raise RuntimeError("Edge returned empty audio")
+    return np.frombuffer(decoded.samples, dtype=np.float32)
+
+
+def synthesize(text, edge_timeout=EDGE_TIMEOUT):
+    global _edge_retry_after
+    if config["speech_mode"] == "edge" and time.monotonic() >= _edge_retry_after:
+        try:
+            audio = synthesize_edge(text, edge_timeout)
+            log.info("Edge speech synthesized with %s", config["edge_voice"])
+            return audio, EDGE_SAMPLE_RATE
+        except Exception as exc:
+            log.warning("Edge speech failed (%s); using Supertonic", type(exc).__name__)
+            # Skip the online attempt for subsequent selections during an outage.
+            # If offline speech is unavailable, let the next request try Edge again.
+            if offline_ready:
+                if not isinstance(exc, TimeoutError) or edge_timeout >= EDGE_TIMEOUT:
+                    _edge_retry_after = time.monotonic() + EDGE_RETRY_DELAY
+                    notify("Edge speech is unavailable. Using the offline voice.")
+                else:
+                    log.info("Edge missed the playback deadline; continuing offline for this reply")
+    return synthesize_offline(text), SAMPLE_RATE
+
+
+def speech_chunks(text, limit=SPEECH_CHUNK_CHARS):
+    """Keep each request short, preferring paragraph and sentence boundaries."""
+    text = text.strip()
+    while len(text) > limit:
+        window = text[:limit + 1]
+        cut = 0
+        for pattern in (r"\n[ \t]*\n|[.!?][\"'”’)\]]*(?=\s)|[。！？][」』）”’]*",
+                        r"[,;:][\"'”’)\]]*(?=\s)|[，；：、]", r"\s"):
+            boundaries = [match.end() for match in re.finditer(pattern, window)
+                          if 0 < match.end() <= limit]
+            if boundaries:
+                cut = boundaries[-1]
+                break
+        cut = cut or limit
+        yield text[:cut].rstrip()
+        text = text[cut:].lstrip()
+    if text:
+        yield text
+
+
+def speech_chunk_limit(offline_only, edge_voice):
+    if not offline_only:
+        if edge_voice == JENNY_VOICE:
+            return JENNY_CHUNK_CHARS
+        if "Multilingual" in edge_voice:
+            return MULTILINGUAL_CHUNK_CHARS
+    return SPEECH_CHUNK_CHARS
+
+
+def _prepare_chunk(audio, sample_rate, output_rate=SAMPLE_RATE, *, final=False):
+    """Reduce synthesized padding without cutting the natural pause entirely."""
+    if sample_rate != output_rate:
+        import miniaudio
+
+        fmt = miniaudio.SampleFormat.FLOAT32
+        audio = np.frombuffer(miniaudio.convert_frames(
+            fmt, 1, sample_rate, audio.tobytes(), fmt, 1, output_rate), dtype=np.float32)
+    if audio.size:
+        level = min(0.001, float(np.max(np.abs(audio))) * 0.01)
+        audible = np.flatnonzero(np.abs(audio) > level)
+        if audible.size:
+            pad = int(0.035 * output_rate)
+            start = max(0, audible[0] - pad)
+            end = len(audio) if final else min(len(audio), audible[-1] + pad + 1)
+            trim_start, trim_end = start > 0, end < len(audio)
+            audio = audio[start:end]
+            # Fade only the quiet margin, not speech, to avoid clicks at joins.
+            if pad and (trim_start or trim_end):
+                audio = audio.copy()
+                fade = np.linspace(0, 1, pad, dtype=np.float32)
+                if trim_start:
+                    audio[:pad] *= fade
+                if trim_end:
+                    audio[-pad:] *= fade[::-1]
+    if final:
+        # Keep the full synthesized tail and give the device time to drain.
+        audio = np.concatenate((audio, np.zeros(int(0.12 * output_rate), dtype=np.float32)))
+    return audio
+
+
+def _play_chunks(job, chunks, offline_only, local_synth=None, output_rate=SAMPLE_RATE):
+    """Synthesize serially into a small buffer and keep one output stream open."""
+    buffer = Queue(maxsize=2)
+    finished = threading.Event()
+    first_ready = threading.Event()
+    prefill_ready = threading.Event()
+    produced = 0
+    first_chunk_slow = False
+    frames_buffered = 0
+    frames_played = 0
+    underrun_frames = 0
+    synthesis_error = None
+    current = None
+    offset = 0
+    stream = None
+    end_pending = False
+
+    def callback(outdata, frames, _time, _status):
+        nonlocal current, offset, frames_played, underrun_frames, end_pending
+        outdata.fill(0)
+        if _active_job != job:
+            raise sd.CallbackAbort
+        if end_pending:
+            raise sd.CallbackStop
+        written = 0
+        while written < frames:
+            if current is None:
+                try:
+                    current = buffer.get_nowait()
+                except Empty:
+                    underrun_frames += frames - written
+                    return
+                if current is None:
+                    # Submit this entire device buffer before signaling stop.
+                    end_pending = True
+                    return
+                offset = 0
+            size = min(frames - written, len(current) - offset)
+            outdata[written:written + size, 0] = current[offset:offset + size]
+            written += size
+            offset += size
+            frames_played += size
+            if offset == len(current):
+                current = None
+
+    def enqueue(item):
+        while _active_job == job and not finished.is_set():
+            try:
+                buffer.put(item, timeout=0.1)
+                return True
+            except Full:
+                pass
+        return False
+
+    def produce():
+        nonlocal offline_only, produced, first_chunk_slow, frames_buffered, synthesis_error
+        try:
+            remaining_chunks = iter(chunks)
+            chunk = next(remaining_chunks, None)
+            while chunk is not None:
+                if _active_job != job or finished.is_set():
+                    return
+                following = next(remaining_chunks, None)
+                started = time.monotonic()
+                if local_synth is not None:
+                    audio, sample_rate = local_synth(chunk)
+                elif offline_only:
+                    audio, sample_rate = synthesize_offline(chunk), SAMPLE_RATE
+                else:
+                    timeout = EDGE_TIMEOUT
+                    if produced and offline_ready:
+                        remaining = (frames_buffered - frames_played) / output_rate
+                        # Leave the local voice time to render before the
+                        # audio already queued runs out.
+                        timeout = min(timeout, max(0, remaining - OFFLINE_SYNTHESIS_HEADROOM))
+                    if timeout:
+                        audio, sample_rate = synthesize(chunk, timeout)
+                    else:
+                        log.info("job %d: low audio buffer; continuing offline", job)
+                        audio, sample_rate = synthesize_offline(chunk), SAMPLE_RATE
+                    offline_only = sample_rate == SAMPLE_RATE
+                audio = _prepare_chunk(audio, sample_rate, output_rate, final=following is None)
+                if not enqueue(audio):
+                    return
+                frames_buffered += len(audio)
+                log.info("job %d: buffered %.1fs of audio", job, len(audio) / output_rate)
+                produced += 1
+                if produced == 1 and local_synth is not None:
+                    first_chunk_slow = time.monotonic() - started > len(audio) / output_rate
+                first_ready.set()
+                if produced == 2:
+                    prefill_ready.set()
+                chunk = following
+        except Exception as exc:
+            synthesis_error = exc
+        finally:
+            first_ready.set()
+            prefill_ready.set()
+            enqueue(None)
+
+    threading.Thread(target=produce, name="speech-synthesis", daemon=True).start()
+    try:
+        while not first_ready.wait(0.1):
+            if _active_job != job:
+                return
+        if produced:
+            # Give a fast second chunk time to buffer, but don't hold speech
+            # for the full duration of a second network request.
+            if first_chunk_slow:
+                # Kokoro can run slower than playback. Buffer a second chunk
+                # when needed so the first join doesn't run out of audio.
+                while not prefill_ready.wait(0.1):
+                    if _active_job != job:
+                        return
+            else:
+                prefill_ready.wait(PLAYBACK_PREFILL_WAIT)
+            with _state_lock:
+                if _active_job != job:
+                    return
+                stream = sd.OutputStream(samplerate=output_rate, channels=1, dtype="float32",
+                                         callback=callback, finished_callback=finished.set)
+                stream.start()
+                set_state("speaking")
+            while _active_job == job and not finished.wait(0.1):
+                pass
+        if _active_job == job and synthesis_error is not None:
+            raise synthesis_error
+    finally:
+        finished.set()
+        if stream is not None:
+            stream.close()
+        if underrun_frames:
+            log.info("job %d: playback waited %.2fs for synthesis",
+                     job, underrun_frames / output_rate)
+
+
 def is_busy():
     with _state_lock:
         return _active_job != 0
@@ -345,11 +654,12 @@ def stop_speech():
     global _active_job
     with _state_lock:
         _active_job = 0
-    try:
-        sd.stop()
-    except Exception:
-        log.exception("sd.stop failed")
-    set_state("idle")
+        _opencode_queue.clear()
+        try:
+            sd.stop()
+        except Exception:
+            log.exception("sd.stop failed")
+        set_state("idle")
 
 
 def trigger(source):
@@ -368,16 +678,22 @@ def trigger(source):
         return
     job = next(_job_seq)
     with _state_lock:
+        if _active_job:
+            return
         _active_job = job
     threading.Thread(target=_run_job, args=(job, source), daemon=True).start()
 
 
-def _run_job(job, source):
+def _run_job(job, source, text=None):
     global _active_job
     try:
         log.info("job %d start (%s)", job, source)
-        set_state("busy")
-        text = grab_selection() if source == "selection" else read_clipboard()
+        with _state_lock:
+            if _active_job != job:
+                return
+            set_state("busy")
+        if text is None:
+            text = grab_selection(job) if source == "selection" else read_clipboard()
         if _active_job != job:
             return
         if not text:
@@ -389,13 +705,21 @@ def _run_job(job, source):
             text = text[:MAX_CHARS]
             notify(f"That is a lot of text - reading the first {MAX_CHARS} characters.")
         log.info("job %d: synthesizing %d chars", job, len(text))
-        audio = synthesize(text)
-        if _active_job != job:
-            return
-        log.info("job %d: playing %.1fs of audio", job, len(audio) / SAMPLE_RATE)
-        set_state("speaking")
-        sd.play(audio, SAMPLE_RATE)
-        sd.wait()
+        mode = config["speech_mode"]
+        if mode == "kokoro":
+            synth = partial(synthesize_kokoro, voice=config["kokoro_voice"],
+                            speed=float(config["speed"]))
+            output_rate = KOKORO_SAMPLE_RATE
+            try:
+                sd.check_output_settings(samplerate=output_rate, channels=1, dtype="float32")
+            except sd.PortAudioError:
+                output_rate = SAMPLE_RATE
+            _play_chunks(job, speech_chunks(text, KOKORO_CHUNK_CHARS),
+                         offline_only=True, local_synth=synth, output_rate=output_rate)
+        else:
+            offline_only = mode == "offline"
+            limit = speech_chunk_limit(offline_only, config["edge_voice"])
+            _play_chunks(job, speech_chunks(text, limit), offline_only)
     except Exception as exc:
         log.exception("speech job failed")
         notify(f"Something went wrong: {exc}")
@@ -403,9 +727,101 @@ def _run_job(job, source):
         with _state_lock:
             if _active_job == job:
                 _active_job = 0
-            idle = _active_job == 0
-        if idle:
-            set_state("idle")
+                set_state("idle")
+                _start_opencode_job()
+
+
+# --- OpenCode bridge -------------------------------------------------------
+_opencode_server = None
+
+
+def _opencode_endpoint_path():
+    return Path(os.environ["LOCALAPPDATA"]) / "SayLect" / "opencode.json"
+
+
+def _start_opencode_job():
+    """Start a queued reply while holding _state_lock."""
+    global _active_job
+    if not _active_job and _opencode_queue and config["read_opencode"]:
+        _active_job = next(_job_seq)
+        threading.Thread(target=_run_job, args=(_active_job, "opencode",
+                                                _opencode_queue.popleft()),
+                         daemon=True).start()
+
+
+class _OpenCodeHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(2)
+        super().setup()
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        status = self.receive_reply()
+        self.send_response(status)
+        self.end_headers()
+
+    def receive_reply(self):
+        auth = self.headers.get("Authorization", "").encode("utf-8")
+        if self.path != "/reply" or not secrets.compare_digest(auth, self.server.auth):
+            return 404
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4 * MAX_CHARS:
+                return 413
+            text = self.rfile.read(length).decode("utf-8").strip()
+        except (ValueError, OSError):
+            return 400
+        if not text or len(text) > MAX_CHARS:
+            return 400
+        with _state_lock:
+            if not config["read_opencode"] or not engine_ready.is_set():
+                return 503
+            _opencode_queue.append(text)
+            _start_opencode_job()
+        return 202
+
+
+def publish_opencode_endpoint():
+    global _opencode_server
+    path = _opencode_endpoint_path()
+    if not config["read_opencode"]:
+        path.unlink(missing_ok=True)
+        return
+    if _opencode_server is None:
+        _opencode_server = HTTPServer(("127.0.0.1", 0), _OpenCodeHandler)
+        _opencode_server.auth = f"Bearer {secrets.token_urlsafe(32)}".encode("ascii")
+        threading.Thread(target=_opencode_server.serve_forever, daemon=True).start()
+    else:
+        _opencode_server.auth = f"Bearer {secrets.token_urlsafe(32)}".encode("ascii")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps({"port": _opencode_server.server_port,
+                                "authorization": _opencode_server.auth.decode("ascii")}),
+                    encoding="utf-8")
+    temp.replace(path)
+
+
+def toggle_opencode(_icon, _item):
+    with _state_lock:
+        config["read_opencode"] = not config["read_opencode"]
+        _opencode_queue.clear()
+    try:
+        publish_opencode_endpoint()
+    except OSError:
+        log.exception("could not update the OpenCode bridge")
+        config["read_opencode"] = False
+        notify("Could not update the OpenCode bridge. See saylect.log.")
+    else:
+        if config["read_opencode"]:
+            notify("OpenCode replies will use your selected speech engine. "
+                   "Edge mode sends reply text to Microsoft.")
+    save_config()
+
+
+def opencode_enabled(_item):
+    return config["read_opencode"]
 
 
 # --- start with Windows ----------------------------------------------------
@@ -447,17 +863,49 @@ def toggle_autostart(_icon, _item):
 # --- tray menu -------------------------------------------------------------
 def select_voice(voice, _icon, _item):
     config["voice"] = voice
+    config["speech_mode"] = "offline"
     save_config()
-    if engine_ready.is_set():
+    if offline_ready:
         try:
             get_style(voice)
         except Exception:
             log.exception("could not load voice %s", voice)
-    notify(f"Voice set to {voice}.")
+    notify(f"Offline voice set to {voice}.")
 
 
 def voice_checked(voice, _item):
     return config.get("voice") == voice
+
+
+def select_speech_mode(mode, _icon, _item):
+    config["speech_mode"] = mode
+    save_config()
+
+
+def speech_mode_checked(mode, _item):
+    return config["speech_mode"] == mode
+
+
+def select_edge_voice(voice, _icon, _item):
+    global _edge_retry_after
+    config["edge_voice"] = voice
+    config["speech_mode"] = "edge"
+    _edge_retry_after = 0.0
+    save_config()
+
+
+def edge_voice_checked(voice, _item):
+    return config["edge_voice"] == voice
+
+
+def select_kokoro_voice(voice, _icon, _item):
+    config["kokoro_voice"] = voice
+    config["speech_mode"] = "kokoro"
+    save_config()
+
+
+def kokoro_voice_checked(voice, _item):
+    return config["kokoro_voice"] == voice
 
 
 def select_speed(value, _icon, _item):
@@ -517,10 +965,6 @@ def do_stop(_icon, _item):
 def do_quit(_icon, _item):
     log.info("quitting")
     try:
-        keyboard.unhook_all()
-    except Exception:
-        pass
-    try:
         sd.stop()
     except Exception:
         pass
@@ -529,6 +973,23 @@ def do_quit(_icon, _item):
 
 
 def build_menu():
+    mode_items = [
+        pystray.MenuItem(label, partial(select_speech_mode, mode),
+                         checked=partial(speech_mode_checked, mode), radio=True)
+        for label, mode in (("Edge (online) with offline fallback", "edge"),
+                            ("Supertonic (offline only)", "offline"),
+                            ("Kokoro (offline English)", "kokoro"))
+    ]
+    edge_voice_items = [
+        pystray.MenuItem(label, partial(select_edge_voice, voice),
+                         checked=partial(edge_voice_checked, voice), radio=True)
+        for label, voice in EDGE_VOICES
+    ]
+    kokoro_voice_items = [
+        pystray.MenuItem(label, partial(select_kokoro_voice, voice),
+                         checked=partial(kokoro_voice_checked, voice), radio=True)
+        for label, voice in KOKORO_VOICES
+    ]
     voice_items = [
         pystray.MenuItem(
             ("Female " + v[1]) if v[0] == "F" else ("Male " + v[1]),
@@ -561,12 +1022,16 @@ def build_menu():
         pystray.MenuItem(f"Hotkey:  {HOTKEY_LABEL}", lambda *a: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Speak clipboard", speak_clipboard),
+        pystray.MenuItem("Read OpenCode replies", toggle_opencode, checked=opencode_enabled),
         pystray.MenuItem("Stop", do_stop),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Voice", pystray.Menu(*voice_items)),
+        pystray.MenuItem("Speech engine", pystray.Menu(*mode_items)),
+        pystray.MenuItem("Edge voice", pystray.Menu(*edge_voice_items)),
+        pystray.MenuItem("Kokoro voice", pystray.Menu(*kokoro_voice_items)),
+        pystray.MenuItem("Offline voice", pystray.Menu(*voice_items)),
         pystray.MenuItem("Speed", pystray.Menu(*speed_items)),
-        pystray.MenuItem("Quality", pystray.Menu(*quality_items)),
-        pystray.MenuItem("Language", pystray.Menu(*lang_items)),
+        pystray.MenuItem("Offline quality", pystray.Menu(*quality_items)),
+        pystray.MenuItem("Offline language", pystray.Menu(*lang_items)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Use GPU (DirectML)", toggle_gpu, checked=gpu_enabled),
         pystray.MenuItem("Start with Windows", toggle_autostart,
@@ -576,48 +1041,83 @@ def build_menu():
 
 
 # --- startup ---------------------------------------------------------------
-def on_setup(tray):
+def on_setup(tray, hotkey_error=None):
     tray.visible = True
     set_state("loading")
     load_engine()
+    engine_ready.set()
     try:
-        keyboard.add_hotkey(HOTKEY, lambda: trigger("selection"), suppress=True)
-        log.info("hotkey registered: %s", HOTKEY)
-    except Exception as exc:
-        log.exception("could not register hotkey")
-        notify(f"Could not register the hotkey {HOTKEY_LABEL}: {exc}")
-
-
-_instance_lock = None
+        publish_opencode_endpoint()
+    except OSError:
+        config["read_opencode"] = False
+        log.exception("could not start the OpenCode bridge")
+    set_state("idle")
+    if hotkey_error is not None:
+        notify(f"Could not register the hotkey {HOTKEY_LABEL}: {hotkey_error}")
+    elif offline_ready or config["speech_mode"] in ("edge", "kokoro"):
+        notify(f"Ready. Select text anywhere and press {HOTKEY_LABEL}.")
 
 
 def acquire_single_instance():
-    """Hold a localhost port for the process lifetime so only one app runs."""
-    global _instance_lock
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", 50607))
-        sock.listen(1)
-        _instance_lock = sock
-        return True
-    except OSError:
-        sock.close()
-        return False
+    """Return a mutex handle, or None if SayLect is already in this session."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_mutex = kernel32.CreateMutexW
+    create_mutex.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    create_mutex.restype = wintypes.HANDLE
+    ctypes.set_last_error(0)
+    handle = create_mutex(
+        None, False, r"Local\SayLect-4f304a4b-1091-4eb7-9eb4-76de8dfce0b0")
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        close_instance_lock(handle)
+        return None
+    return handle
+
+
+def close_instance_lock(handle):
+    close_handle = ctypes.windll.kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    close_handle(handle)
 
 
 def main():
     global icon
     log.info("=== %s starting ===", APP_NAME)
-    if not acquire_single_instance():
+    instance_lock = acquire_single_instance()
+    if instance_lock is None:
         log.info("another instance is already running; exiting")
         ctypes.windll.user32.MessageBoxW(
             0, f"{APP_NAME} is already running.\nLook for the speaker icon "
             "in the system tray.", APP_NAME, 0x40)
         return
-    icon = pystray.Icon(
-        APP_NAME, icon=make_icon(ICON_COLORS["loading"]),
-        title=STATE_TITLE["loading"], menu=build_menu())
-    icon.run(setup=on_setup)
+    hotkey = Hotkey(lambda: trigger("selection"))
+    try:
+        icon = pystray.Icon(
+            APP_NAME, icon=make_icon(ICON_COLORS["loading"]),
+            title=STATE_TITLE["loading"], menu=build_menu())
+        hotkey_error = None
+        try:
+            hotkey.start()
+            log.info("Windows hotkey registered: %s", HOTKEY)
+        except OSError as exc:
+            hotkey_error = exc
+            log.exception("could not register Windows hotkey")
+        icon.run(setup=partial(on_setup, hotkey_error=hotkey_error))
+    finally:
+        try:
+            hotkey.close()
+            if _opencode_server is not None:
+                try:
+                    _opencode_endpoint_path().unlink(missing_ok=True)
+                except OSError:
+                    log.exception("could not remove the OpenCode endpoint file")
+                _opencode_server.shutdown()
+                _opencode_server.server_close()
+        finally:
+            close_instance_lock(instance_lock)
     log.info("=== %s stopped ===", APP_NAME)
 
 

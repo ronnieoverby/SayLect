@@ -1,7 +1,9 @@
 supertonic
-keyboard
 pyperclip
 pystray
 Pillow
 sounddevice
 langdetect
+edge-tts
+miniaudio
+sherpa-onnx==1.13.8
